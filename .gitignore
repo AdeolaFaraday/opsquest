@@ -1,0 +1,15 @@
+# Go binaries
+/backend/opsquest
+/backend/*.exe
+/backend/*.out
+/backend/vendor/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Editor and OS files
+.DS_Store
+.vscode/
+.idea/
