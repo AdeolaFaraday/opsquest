@@ -1,32 +1,93 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/AdeolaFaraday/opsquest/internal/config"
+	"github.com/AdeolaFaraday/opsquest/internal/platform/httpserver"
+	"github.com/AdeolaFaraday/opsquest/internal/platform/logger"
 )
 
-type HealthResponse struct {
-	Application string `json:"application"`
-	Status      string `json:"status"`
-	Version     string `json:"version"`
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "application error: %v\n", err)
+		os.Exit(1)
+	}
 }
 
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	response := HealthResponse{
-		Application: "OpsQuest",
-		Status:      "healthy",
-		Version:     "1.0.0",
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
 	}
 
-	json.NewEncoder(w).Encode(response)
-}
+	log, err := logger.New(cfg.LogLevel)
+	if err != nil {
+		return fmt.Errorf("init logger: %w", err)
+	}
 
-func main() {
-	http.HandleFunc("/health", healthHandler)
+	srv := httpserver.New(cfg, log)
 
-	fmt.Println("Server running on http://localhost:8080")
-	http.ListenAndServe(":8080", nil)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Info("starting http server",
+			slog.String("app", cfg.AppName),
+			slog.String("version", cfg.AppVersion),
+			slog.String("addr", cfg.HTTPAddr),
+		)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	var errs []error
+	var serverExited bool
+
+	select {
+	case err := <-serverErr:
+		serverExited = true
+		if err != nil {
+			errs = append(errs, fmt.Errorf("listen and serve: %w", err))
+			log.Error("http server stopped unexpectedly", slog.String("error", err.Error()))
+		}
+	case <-ctx.Done():
+		log.Info("shutdown signal received", slog.Duration("timeout", cfg.ShutdownTimeout))
+	}
+
+	// Common shutdown path for both OS signals and unexpected server failures.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		errs = append(errs, fmt.Errorf("graceful shutdown: %w", err))
+		log.Error("graceful shutdown failed, forcing close", slog.String("error", err.Error()))
+		if closeErr := srv.Close(); closeErr != nil {
+			errs = append(errs, fmt.Errorf("force close: %w", closeErr))
+		}
+	}
+
+	if !serverExited {
+		if err := <-serverErr; err != nil {
+			errs = append(errs, fmt.Errorf("listen and serve: %w", err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	log.Info("http server stopped cleanly")
+	return nil
 }
